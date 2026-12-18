@@ -16,12 +16,16 @@ OUTPUT_DIR = DB_PATH.parent / "outputs"
 OUTPUT_PATH = OUTPUT_DIR / "cell_frequencies.csv"
 STATISTICAL_RESULTS_PATH = OUTPUT_DIR / "statistical_results.csv"
 
-BASELINE_CTE = """
+SAMPLE_METADATA_QUERY = """
+SELECT u.project, u.subject, u.condition, u.age, u.sex, u.treatment,
+       u.response, s.sample, s.sample_type, s.time_from_treatment_start
+FROM samples AS s
+JOIN subjects AS u ON s.subject = u.subject
+"""
+
+BASELINE_CTE = f"""
 WITH baseline AS (
-    SELECT u.project, u.subject, u.condition, u.age, u.sex, u.treatment,
-           u.response, s.sample, s.sample_type, s.time_from_treatment_start
-    FROM samples AS s
-    JOIN subjects AS u ON s.subject = u.subject
+    {SAMPLE_METADATA_QUERY}
     WHERE u.condition = 'melanoma'
       AND u.treatment = 'miraclib'
       AND s.sample_type = 'PBMC'
@@ -41,6 +45,11 @@ def get_cell_frequencies(db_path: Path = DB_PATH) -> pd.DataFrame:
     return _read_query(
         "SELECT * FROM cell_frequencies ORDER BY sample, population", db_path
     )
+
+
+def get_sample_metadata(db_path: Path = DB_PATH) -> pd.DataFrame:
+    """Return one row of subject and specimen metadata per sample."""
+    return _read_query(SAMPLE_METADATA_QUERY + "ORDER BY s.sample", db_path)
 
 
 def get_response_cohort(db_path: Path = DB_PATH) -> pd.DataFrame:
