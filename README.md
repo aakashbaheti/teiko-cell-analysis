@@ -2,7 +2,7 @@
 
 An analytical workflow and Streamlit dashboard for exploring immune cell population frequencies and their association with treatment response. The supplied `cell-count.csv` contains 10,500 samples from 3,500 subjects across three projects, with measurements at days 0, 7, and 14.
 
-**Deployed dashboard URL — Pending Phase 7.**
+**Live dashboard:** [https://teiko-cell-analysis-aakash.streamlit.app](https://teiko-cell-analysis-aakash.streamlit.app)
 
 ## Quick start
 
