@@ -24,6 +24,10 @@ All three commands use the appropriate interpreter automatically. For a local Py
 
 In Codespaces, open the forwarded port 8501 from the **Ports** tab. For a local instance, open [http://localhost:8501](http://localhost:8501). The dashboard has three tabs for cell frequencies, treatment response comparisons, and baseline subset analysis. Stop the server with Ctrl+C. Re-run `make pipeline` after updating the source data.
 
+### Hosted startup
+
+For Streamlit Community Cloud, select Python 3.13 and set `TEIKO_AUTO_INIT_DB = "1"` in the app's Advanced settings under Secrets. Other hosting platforms can set the same value as an environment variable. On startup, the dashboard uses the validated CSV loader to create SQLite if the database is absent. Existing databases are reused, and the local Makefile workflow remains available. [Streamlit deployment settings](https://docs.streamlit.io/deploy/streamlit-community-cloud/deploy-your-app/deploy)
+
 ## Repository structure
 
 ```text
@@ -78,7 +82,21 @@ For each subject and population, frequencies are averaged across their eligible 
 
 CD4 T cells are the only population reaching statistical significance after Holm correction, with a raw p-value of 0.004515 and a 95% confidence interval of [0.198, 1.073] percentage points for the mean difference.
 
-The dashboard offers both individual sample distributions and subject-level distributions. Statistical inference always uses the subject-level averages.
+The dashboard offers both individual sample distributions and subject-level distributions. The primary statistical inference always uses the subject-level averages.
+
+### Supplementary sensitivity analyses
+
+Two-sided Mann–Whitney U tests compare the distributions of the same subject-level averages using ranks. Baseline-only Welch's t-tests use day-0 frequencies, with a single value per subject and population. Both analyses include 331 responders and 325 non-responders, and each applies its own Holm correction across the five populations.
+
+| Population | Mann–Whitney Holm p-value | Baseline Welch Holm p-value |
+|---|---:|---:|
+| B cell | 0.793475 | 1.000000 |
+| CD8 T cell | 0.793475 | 1.000000 |
+| CD4 T cell | 0.062111 | 1.000000 |
+| NK cell | 0.506979 | 1.000000 |
+| Monocyte | 0.793475 | 1.000000 |
+
+Neither supplementary analysis reaches the adjusted significance threshold of 0.05 for any population. The CD4 rank test has a raw p-value of 0.012422. The day-0 CD4 Welch comparison estimates a +0.145 percentage-point difference (raw p = 0.708499). The strength of evidence varies by method and observation period. These exploratory comparisons concern associations with response, while validated predictive performance requires a separate prediction study and validation. Full results are accessible in the dashboard's supplementary section and in the two sensitivity CSVs.
 
 ### Statistical limitations
 
@@ -111,6 +129,8 @@ An independent query includes male melanoma responders at day 0 across all treat
 | `baseline_response_counts.csv` | Distinct subject counts by response |
 | `baseline_sex_counts.csv` | Distinct subject counts by sex |
 | `male_melanoma_b_cell.csv` | Independent raw B cell average and sample count |
+| `mann_whitney_sensitivity.csv` | Subject-level Mann–Whitney U tests, medians, and corrected p-values |
+| `baseline_welch_sensitivity.csv` | Day-0 subject-level Welch comparisons, confidence intervals, and corrected p-values |
 
 ## Automated tests
 

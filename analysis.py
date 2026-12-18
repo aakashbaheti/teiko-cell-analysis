@@ -7,7 +7,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from scipy.stats import ttest_ind
+from scipy.stats import mannwhitneyu, ttest_ind
 
 from load_data import DB_PATH, POPULATIONS
 
@@ -15,6 +15,8 @@ from load_data import DB_PATH, POPULATIONS
 OUTPUT_DIR = DB_PATH.parent / "outputs"
 OUTPUT_PATH = OUTPUT_DIR / "cell_frequencies.csv"
 STATISTICAL_RESULTS_PATH = OUTPUT_DIR / "statistical_results.csv"
+MANN_WHITNEY_PATH = OUTPUT_DIR / "mann_whitney_sensitivity.csv"
+BASELINE_WELCH_PATH = OUTPUT_DIR / "baseline_welch_sensitivity.csv"
 
 SAMPLE_METADATA_QUERY = """
 SELECT u.project, u.subject, u.condition, u.age, u.sex, u.treatment,
@@ -140,6 +142,44 @@ def compare_responses(subject_frequencies: pd.DataFrame) -> pd.DataFrame:
     return summary
 
 
+def compare_responses_mann_whitney(subject_frequencies: pd.DataFrame) -> pd.DataFrame:
+    """Run two-sided Mann-Whitney U tests on the same patient-level means."""
+    if subject_frequencies.duplicated(["subject", "population"]).any():
+        raise ValueError("Statistical inference requires one observation per subject and population")
+
+    results = []
+    for population in POPULATIONS:
+        groups = subject_frequencies.loc[subject_frequencies["population"] == population]
+        responders = groups.loc[groups["response"] == "yes", "percentage"].to_numpy()
+        non_responders = groups.loc[groups["response"] == "no", "percentage"].to_numpy()
+        if min(len(responders), len(non_responders)) == 0:
+            raise ValueError(f"{population}: Mann-Whitney U requires subjects in both groups")
+
+        test = mannwhitneyu(
+            responders, non_responders, alternative="two-sided", method="auto", nan_policy="raise"
+        )
+        results.append({
+            "population": population,
+            "responder_subject_count": len(responders),
+            "non_responder_subject_count": len(non_responders),
+            "responder_median_percentage": np.median(responders),
+            "non_responder_median_percentage": np.median(non_responders),
+            "u_statistic": test.statistic,
+            "raw_p_value": test.pvalue,
+        })
+
+    summary = pd.DataFrame(results)
+    summary["adjusted_p_value"] = apply_holm_correction(summary["raw_p_value"])
+    summary["significant"] = summary["adjusted_p_value"] < 0.05
+    return summary
+
+
+def compare_baseline_responses(cohort: pd.DataFrame) -> pd.DataFrame:
+    """Apply the primary Welch procedure to subject-level day-0 frequencies only."""
+    baseline = cohort.loc[cohort["time_from_treatment_start"] == 0]
+    return compare_responses(calculate_subject_frequencies(baseline))
+
+
 def get_baseline_cohort(db_path: Path = DB_PATH) -> pd.DataFrame:
     """Return the sample and subject metadata for the baseline cohort."""
     return _read_query(BASELINE_CTE + "SELECT * FROM baseline ORDER BY sample", db_path)
@@ -221,6 +261,8 @@ if __name__ == "__main__":
     cohort = get_response_cohort()
     subject_frequencies = calculate_subject_frequencies(cohort)
     statistical_results = compare_responses(subject_frequencies)
+    mann_whitney_results = compare_responses_mann_whitney(subject_frequencies)
+    baseline_welch_results = compare_baseline_responses(cohort)
     baseline_cohort = get_baseline_cohort()
     baseline_project_counts = get_baseline_project_counts()
     baseline_response_counts = get_baseline_response_counts()
@@ -234,6 +276,8 @@ if __name__ == "__main__":
     export_csv(baseline_response_counts, OUTPUT_DIR / "baseline_response_counts.csv")
     export_csv(baseline_sex_counts, OUTPUT_DIR / "baseline_sex_counts.csv")
     export_csv(b_cell_summary, OUTPUT_DIR / "male_melanoma_b_cell.csv")
+    export_csv(mann_whitney_results, MANN_WHITNEY_PATH)
+    export_csv(baseline_welch_results, BASELINE_WELCH_PATH)
 
     average = b_cell_summary.loc[0, "average_b_cell_count"]
     if pd.isna(average):

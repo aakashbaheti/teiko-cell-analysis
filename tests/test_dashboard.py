@@ -4,6 +4,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import pytest
 from streamlit.testing.v1 import AppTest
 
 import analysis
@@ -192,11 +193,22 @@ def test_dashboard_matches_analytical_functions(tmp_path, monkeypatch):
     assert display_statistics["Significant"].tolist() == statistics["significant"].map({True: "Yes", False: "No"}).tolist()
 
     projects = analysis.get_baseline_project_counts(database).set_index("project")["sample_count"]
-    assert app.dataframe[2].value.set_index("Project")["Samples"].to_dict() == projects.to_dict()
+    baseline_tables = app.tabs[2].dataframe
+    assert baseline_tables[0].value.set_index("Project")["Samples"].to_dict() == projects.to_dict()
     responses = analysis.get_baseline_response_counts(database).set_index("response")["subject_count"]
-    assert app.dataframe[3].value.set_index("Response")["Subjects"].to_dict() == responses.rename(index=RESPONSE_LABELS).to_dict()
+    assert baseline_tables[1].value.set_index("Response")["Subjects"].to_dict() == responses.rename(index=RESPONSE_LABELS).to_dict()
     sexes = analysis.get_baseline_sex_counts(database).set_index("sex")["subject_count"]
-    assert app.dataframe[4].value.set_index("Sex")["Subjects"].to_dict() == sexes.rename(index={"F": "Female", "M": "Male"}).to_dict()
+    assert baseline_tables[2].value.set_index("Sex")["Subjects"].to_dict() == sexes.rename(index={"F": "Female", "M": "Male"}).to_dict()
+
+    sensitivity = next(expander for expander in app.expander if expander.label == "Supplementary sensitivity analyses")
+    mann_whitney = analysis.compare_responses_mann_whitney(subjects)
+    baseline_welch = analysis.compare_baseline_responses(cohort)
+    assert len(sensitivity.dataframe) == 2
+    for table, expected in zip(sensitivity.dataframe, (mann_whitney, baseline_welch)):
+        assert table.value["Population"].tolist() == expected["population"].map(POPULATION_LABELS).tolist()
+        np.testing.assert_array_equal(table.value["Raw p-value"], expected["raw_p_value"])
+        np.testing.assert_array_equal(table.value["Holm p-value"], expected["adjusted_p_value"])
+        assert table.value["Significant"].tolist() == expected["significant"].map({True: "Yes", False: "No"}).tolist()
 
     count_charts = [
         spec["data"] for spec in chart_specs(app)
@@ -259,6 +271,7 @@ def test_dashboard_handles_empty_analytical_cohorts(tmp_path, monkeypatch):
 
 
 def test_dashboard_reports_missing_database(tmp_path, monkeypatch):
+    monkeypatch.delenv("TEIKO_AUTO_INIT_DB", raising=False)
     missing = tmp_path / "missing.db"
     app = start_dashboard(missing, monkeypatch)
     assert len(app.error) == 1
@@ -266,3 +279,49 @@ def test_dashboard_reports_missing_database(tmp_path, monkeypatch):
     assert "python load_data.py" in app.error[0].value
     assert not app.tabs
     assert not missing.exists()
+
+
+@pytest.mark.parametrize("configuration", ["environment", "secret"])
+def test_hosted_dashboard_initializes_database_once(tmp_path, monkeypatch, configuration):
+    database = tmp_path / "hosted.db"
+    source = tmp_path / "source.csv"
+    pd.read_csv(loader.CSV_PATH).head(6).to_csv(source, index=False)
+    monkeypatch.setattr(loader, "DB_PATH", database)
+    monkeypatch.setattr(loader, "CSV_PATH", source)
+    monkeypatch.delenv("TEIKO_AUTO_INIT_DB", raising=False)
+
+    app = AppTest.from_file(str(APP_PATH), default_timeout=45)
+    if configuration == "environment":
+        monkeypatch.setenv("TEIKO_AUTO_INIT_DB", "1")
+    else:
+        app.secrets["TEIKO_AUTO_INIT_DB"] = "1"
+    app.run()
+    assert not app.exception
+    assert not app.error
+    assert database.exists()
+    assert app.metric[0].value == "6"
+    assert len(app.dataframe[0].value) == 30
+
+    original = database.read_bytes()
+    modified_time = database.stat().st_mtime_ns
+    source.unlink()
+    app.run()
+    assert not app.exception
+    assert not app.error
+    assert database.read_bytes() == original
+    assert database.stat().st_mtime_ns == modified_time
+    assert app.metric[0].value == "6"
+
+
+def test_hosted_dashboard_reports_invalid_source_csv(tmp_path, monkeypatch):
+    database = tmp_path / "hosted.db"
+    source = tmp_path / "invalid.csv"
+    source.write_text("bad,header\n", encoding="utf-8")
+    monkeypatch.setattr(loader, "CSV_PATH", source)
+    monkeypatch.setenv("TEIKO_AUTO_INIT_DB", "1")
+    app = start_dashboard(database, monkeypatch)
+    assert len(app.error) == 1
+    assert "Could not initialize" in app.error[0].value
+    assert "CSV header" in app.error[0].value
+    assert not database.exists()
+    assert not app.tabs

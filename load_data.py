@@ -5,6 +5,7 @@ import sqlite3
 import tempfile
 from contextlib import closing
 from pathlib import Path
+from threading import Lock
 
 
 ROOT = Path(__file__).resolve().parent
@@ -21,6 +22,7 @@ TEXT_COLUMNS = (
     "project", "subject", "condition", "sex", "treatment", "response", "sample", "sample_type",
 )
 SQLITE_INT_MAX = 2**63 - 1
+_INITIALIZATION_LOCK = Lock()
 
 
 def _parse_integer(
@@ -158,6 +160,13 @@ def load_data(csv_path: Path = CSV_PATH, db_path: Path = DB_PATH) -> dict[str, i
         temporary_db.replace(db_path)
 
     return counts
+
+
+def initialize_database_if_missing(csv_path: Path = CSV_PATH, db_path: Path = DB_PATH) -> None:
+    """Initialize a hosted database once, using the validated CSV loader."""
+    with _INITIALIZATION_LOCK:
+        if not Path(db_path).exists():
+            load_data(csv_path, db_path)
 
 
 if __name__ == "__main__":

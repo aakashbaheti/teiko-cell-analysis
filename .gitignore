@@ -13,3 +13,6 @@ __pycache__/
 .venv/
 venv/
 outputs/
+
+# Local Streamlit secrets
+.streamlit/secrets.toml

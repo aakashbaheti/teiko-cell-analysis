@@ -4,12 +4,14 @@ from contextlib import closing
 import numpy as np
 import pandas as pd
 import pytest
-from scipy.stats import t
+from scipy.stats import mannwhitneyu, t, ttest_ind
 
 from analysis import (
     apply_holm_correction,
     calculate_subject_frequencies,
+    compare_baseline_responses,
     compare_responses,
+    compare_responses_mann_whitney,
     export_csv,
     get_response_cohort,
 )
@@ -226,3 +228,88 @@ def test_full_cohort_statistics_match_independent_csv_calculations(tmp_path):
     pd.testing.assert_frame_equal(
         pd.read_csv(output, float_precision="round_trip"), results.reset_index(), check_exact=True
     )
+
+
+def test_sensitivity_analyses_match_independent_csv_calculations(tmp_path):
+    database = tmp_path / "cells.db"
+    load_data(CSV_PATH, database)
+    cohort = get_response_cohort(database)
+    mann_whitney = compare_responses_mann_whitney(calculate_subject_frequencies(cohort)).set_index("population")
+    baseline_welch = compare_baseline_responses(cohort).set_index("population")
+
+    source = pd.read_csv(CSV_PATH)
+    eligible = source.loc[
+        source["condition"].eq("melanoma")
+        & source["treatment"].eq("miraclib")
+        & source["sample_type"].eq("PBMC")
+        & source["response"].isin(["yes", "no"])
+    ].copy()
+    eligible[list(POPULATIONS)] = eligible[list(POPULATIONS)].div(
+        eligible[list(POPULATIONS)].sum(axis=1), axis=0
+    ) * 100
+    all_means = eligible.groupby(["subject", "response"])[list(POPULATIONS)].mean()
+    baseline = eligible.loc[eligible["time_from_treatment_start"].eq(0)]
+    baseline_means = baseline.groupby(["subject", "response"])[list(POPULATIONS)].mean()
+    assert set(cohort.loc[cohort["time_from_treatment_start"].eq(0), "sample"]) == set(baseline["sample"])
+
+    for results, means, test_method in (
+        (mann_whitney, all_means, mannwhitneyu), (baseline_welch, baseline_means, ttest_ind)
+    ):
+        assert results.index.tolist() == list(POPULATIONS)
+        raw_p_values = {}
+        for population in POPULATIONS:
+            a = means.xs("yes", level="response")[population]
+            b = means.xs("no", level="response")[population]
+            row = results.loc[population]
+            assert row["responder_subject_count"] == len(a) == 331
+            assert row["non_responder_subject_count"] == len(b) == 325
+            if test_method is mannwhitneyu:
+                test = mannwhitneyu(a, b, alternative="two-sided", method="auto")
+                assert row["u_statistic"] == pytest.approx(test.statistic)
+                assert row["responder_median_percentage"] == pytest.approx(a.median())
+                assert row["non_responder_median_percentage"] == pytest.approx(b.median())
+            else:
+                test = ttest_ind(a, b, equal_var=False, alternative="two-sided")
+                interval = test.confidence_interval(confidence_level=0.95)
+                assert row["mean_difference_pp"] == pytest.approx(a.mean() - b.mean(), abs=1e-12)
+                assert row["ci_95_lower_pp"] == pytest.approx(interval.low, abs=1e-12)
+                assert row["ci_95_upper_pp"] == pytest.approx(interval.high, abs=1e-12)
+            raw_p_values[population] = test.pvalue
+            assert row["raw_p_value"] == pytest.approx(test.pvalue, abs=1e-12)
+
+        running_max = 0
+        for rank, (population, p) in enumerate(sorted(raw_p_values.items(), key=lambda item: item[1])):
+            running_max = max(running_max, p * (len(raw_p_values) - rank))
+            adjusted = min(1, running_max)
+            assert results.loc[population, "adjusted_p_value"] == pytest.approx(adjusted, abs=1e-12)
+            assert results.loc[population, "significant"] == (adjusted < 0.05)
+
+
+def test_baseline_sensitivity_averages_repeat_day_zero_samples_and_excludes_follow_up():
+    samples = [
+        ("r1_first", "r1", "yes", 0, 10), ("r1_second", "r1", "yes", 0, 30),
+        ("r1_later", "r1", "yes", 7, 35), ("r2", "r2", "yes", 0, 40),
+        ("n1", "n1", "no", 0, 15), ("n2", "n2", "no", 0, 25),
+        ("r3_later", "r3", "yes", 14, 5),
+    ]
+    records = []
+    for sample, subject, response, day, b_cell in samples:
+        percentages = [b_cell, 10 + b_cell // 5, 20 + b_cell // 10, 10 + b_cell // 10]
+        percentages.append(100 - sum(percentages))
+        for population, percentage in zip(POPULATIONS, percentages):
+            records.append({
+                "sample": sample, "subject": subject, "project": "prj1", "response": response,
+                "time_from_treatment_start": day, "population": population, "percentage": percentage,
+            })
+    cohort = pd.DataFrame(records)
+    baseline = compare_baseline_responses(cohort).set_index("population").loc["b_cell"]
+    assert baseline["responder_subject_count"] == 2
+    assert baseline["non_responder_subject_count"] == 2
+    assert baseline["responder_mean_percentage"] == 30
+    assert baseline["non_responder_mean_percentage"] == 20
+    assert baseline["raw_p_value"] == pytest.approx(ttest_ind([20, 40], [15, 25], equal_var=False).pvalue)
+
+
+def test_mann_whitney_rejects_duplicate_subject_population(sample_observations):
+    with pytest.raises(ValueError, match="one observation per subject"):
+        compare_responses_mann_whitney(sample_observations)

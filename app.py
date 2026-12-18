@@ -1,5 +1,7 @@
 """Interactive clinical analysis of the Teiko cell-count dataset."""
 
+import csv
+import os
 import sqlite3
 from pathlib import Path
 
@@ -9,7 +11,9 @@ import streamlit as st
 
 from analysis import (
     calculate_subject_frequencies,
+    compare_baseline_responses,
     compare_responses,
+    compare_responses_mann_whitney,
     get_baseline_cohort,
     get_baseline_project_counts,
     get_baseline_response_counts,
@@ -19,7 +23,7 @@ from analysis import (
     get_response_cohort,
     get_sample_metadata,
 )
-from load_data import DB_PATH, POPULATIONS
+from load_data import CSV_PATH, DB_PATH, POPULATIONS, initialize_database_if_missing
 
 
 POPULATION_LABELS = {
@@ -58,6 +62,17 @@ def database_version(db_path: Path) -> tuple:
     return (version.st_ino, version.st_size, version.st_mtime_ns, version.st_ctime_ns)
 
 
+def hosted_initialization_enabled() -> bool:
+    """Enable startup initialization through a deployment environment variable or secret."""
+    setting = os.environ.get("TEIKO_AUTO_INIT_DB")
+    if setting is None:
+        try:
+            setting = st.secrets.get("TEIKO_AUTO_INIT_DB")
+        except FileNotFoundError:
+            return False
+    return setting == "1"
+
+
 @st.cache_data(show_spinner=False, max_entries=4)
 def load_dashboard_data(db_path: Path, db_version: tuple) -> dict:
     metadata = get_sample_metadata(db_path)
@@ -66,12 +81,29 @@ def load_dashboard_data(db_path: Path, db_version: tuple) -> dict:
     subject_frequencies = pd.DataFrame()
     statistics = pd.DataFrame()
     response_error = None
+    mann_whitney_results = pd.DataFrame()
+    baseline_welch_results = pd.DataFrame()
+    mann_whitney_error = None
+    baseline_welch_error = None
     if not cohort.empty:
         try:
             subject_frequencies = calculate_subject_frequencies(cohort)
             statistics = compare_responses(subject_frequencies)
         except ValueError as error:
             response_error = str(error)
+
+        if not subject_frequencies.empty:
+            try:
+                mann_whitney_results = compare_responses_mann_whitney(subject_frequencies)
+            except ValueError as error:
+                mann_whitney_error = str(error)
+        else:
+            mann_whitney_error = response_error
+
+        try:
+            baseline_welch_results = compare_baseline_responses(cohort)
+        except ValueError as error:
+            baseline_welch_error = str(error)
 
     return {
         "metadata": metadata,
@@ -80,6 +112,10 @@ def load_dashboard_data(db_path: Path, db_version: tuple) -> dict:
         "subject_frequencies": subject_frequencies,
         "statistics": statistics,
         "response_error": response_error,
+        "mann_whitney_results": mann_whitney_results,
+        "baseline_welch_results": baseline_welch_results,
+        "mann_whitney_error": mann_whitney_error,
+        "baseline_welch_error": baseline_welch_error,
         "baseline": get_baseline_cohort(db_path),
         "project_counts": get_baseline_project_counts(db_path),
         "response_counts": get_baseline_response_counts(db_path),
@@ -194,8 +230,9 @@ def render_frequencies(metadata: pd.DataFrame, frequencies: pd.DataFrame):
         st.plotly_chart(style_chart(figure, 300), width="stretch", theme=None, key="sample_composition")
 
 
-def render_statistical_results(statistics: pd.DataFrame):
-    st.subheader("Statistical results")
+def render_statistical_results(statistics: pd.DataFrame, heading=True):
+    if heading:
+        st.subheader("Primary statistical results")
     if statistics.empty:
         st.info("Statistical results are unavailable for this cohort.")
         return
@@ -221,7 +258,46 @@ def render_statistical_results(statistics: pd.DataFrame):
     st.caption("pp = percentage points. Difference = responder mean minus non-responder mean. CIs are individual 95% Welch intervals.")
 
 
-def render_response(cohort: pd.DataFrame, subjects: pd.DataFrame, statistics: pd.DataFrame, error):
+def render_sensitivity_results(data: dict):
+    with st.expander("Supplementary sensitivity analyses"):
+        st.caption("Exploratory association tests with separate Holm correction across the five populations in each analysis.")
+        st.markdown("**Mann–Whitney U tests on subject-level averages**")
+        mann_whitney = data["mann_whitney_results"]
+        if mann_whitney.empty:
+            st.info(data["mann_whitney_error"] or "Mann–Whitney U results are unavailable.")
+        else:
+            st.caption("Two-sided rank comparisons of the same patient averages used in the primary analysis. Medians are descriptive.")
+            table = pd.DataFrame({
+                "Population": mann_whitney["population"].map(POPULATION_LABELS),
+                "Responder median (%)": mann_whitney["responder_median_percentage"],
+                "Non-responder median (%)": mann_whitney["non_responder_median_percentage"],
+                "U statistic": mann_whitney["u_statistic"],
+                "Raw p-value": mann_whitney["raw_p_value"],
+                "Holm p-value": mann_whitney["adjusted_p_value"],
+                "Significant": mann_whitney["significant"].map({True: "Yes", False: "No"}),
+            })
+            st.dataframe(
+                table.style.format({
+                    "Responder median (%)": "{:.3f}", "Non-responder median (%)": "{:.3f}",
+                    "U statistic": "{:,.1f}", "Raw p-value": "{:.4g}", "Holm p-value": "{:.4g}",
+                }), hide_index=True, width="stretch", height="auto",
+            )
+
+        st.markdown("**Baseline-only Welch's t-tests**")
+        baseline_welch = data["baseline_welch_results"]
+        if baseline_welch.empty:
+            st.info(data["baseline_welch_error"] or "Baseline-only Welch results are unavailable.")
+        else:
+            counts = baseline_welch.iloc[0]
+            st.caption(
+                f"Day 0 only · {int(counts['responder_subject_count']):,} responders · "
+                f"{int(counts['non_responder_subject_count']):,} non-responders. One observation per patient and population."
+            )
+            render_statistical_results(baseline_welch, heading=False)
+        st.caption("These comparisons assess associations with response. Validated predictive performance requires a separate prediction study and validation.")
+
+
+def render_response(cohort: pd.DataFrame, subjects: pd.DataFrame, statistics: pd.DataFrame, error, data: dict):
     st.subheader("Melanoma response comparison")
     st.caption("Fixed cohort — melanoma · miraclib · PBMC · All observed time points · Known response")
     if cohort.empty:
@@ -285,6 +361,7 @@ def render_response(cohort: pd.DataFrame, subjects: pd.DataFrame, statistics: pd
             - Averages across observed time points show associations with treatment response. Pretreatment predictive ability requires a baseline-specific predictive analysis and validation.
             """
         )
+    render_sensitivity_results(data)
 
 
 def render_count_chart(table: pd.DataFrame, category: str, count: str, key: str, colors=None):
@@ -369,6 +446,13 @@ def main(db_path: Path = DB_PATH):
     st.caption("Teiko cell-count dataset")
 
     try:
+        if not db_path.exists() and hosted_initialization_enabled():
+            try:
+                with st.spinner("Initializing SQLite database from cell-count.csv..."):
+                    initialize_database_if_missing(CSV_PATH, db_path)
+            except (OSError, ValueError, csv.Error, sqlite3.Error) as error:
+                st.error(f"Could not initialize the SQLite database from cell-count.csv. {error}")
+                st.stop()
         version = database_version(db_path)
         data = load_dashboard_data(db_path, version)
         if version != database_version(db_path):
@@ -384,7 +468,7 @@ def main(db_path: Path = DB_PATH):
     with frequencies:
         render_frequencies(data["metadata"], data["frequencies"])
     with response:
-        render_response(data["response_cohort"], data["subject_frequencies"], data["statistics"], data["response_error"])
+        render_response(data["response_cohort"], data["subject_frequencies"], data["statistics"], data["response_error"], data)
     with baseline:
         render_baseline(data)
 
