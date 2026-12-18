@@ -63,6 +63,8 @@ def get_response_cohort(db_path: Path = DB_PATH) -> pd.DataFrame:
 
 def calculate_subject_frequencies(cohort: pd.DataFrame) -> pd.DataFrame:
     """Average eligible sample percentages within each subject and population."""
+    if cohort.duplicated(["sample", "population"]).any():
+        raise ValueError("Eligible samples contain duplicate sample/population observations")
     if cohort["percentage"].isna().any():
         raise ValueError("Eligible samples contain undefined cell frequencies")
 

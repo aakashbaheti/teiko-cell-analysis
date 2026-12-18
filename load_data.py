@@ -17,6 +17,9 @@ CSV_COLUMNS = (
     "project", "subject", "condition", "age", "sex", "treatment", "response",
     "sample", "sample_type", "time_from_treatment_start", *POPULATIONS,
 )
+TEXT_COLUMNS = (
+    "project", "subject", "condition", "sex", "treatment", "response", "sample", "sample_type",
+)
 SQLITE_INT_MAX = 2**63 - 1
 
 
@@ -57,6 +60,8 @@ def _read_csv(csv_path: Path):
             for column in CSV_COLUMNS:
                 if column != "response" and not row[column].strip():
                     raise ValueError(f"CSV line {line}: {column} is required")
+                if column in TEXT_COLUMNS and row[column] != row[column].strip():
+                    raise ValueError(f"CSV line {line}: {column} contains surrounding whitespace")
 
             for column, allowed in (
                 ("sex", ("M", "F")),

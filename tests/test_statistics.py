@@ -93,6 +93,66 @@ def test_holm_correction(p_values, expected):
     assert apply_holm_correction(p_values) == pytest.approx(expected)
 
 
+@pytest.mark.parametrize("p_values", [
+    [-0.01, 0.2],
+    [0.2, 1.01],
+    [0.2, np.nan],
+    [0.2, np.inf],
+    [[0.1, 0.2]],
+])
+def test_holm_rejects_invalid_p_values(p_values):
+    with pytest.raises(ValueError, match="P-values must be a one-dimensional sequence"):
+        apply_holm_correction(p_values)
+
+
+@pytest.fixture
+def sample_observations():
+    return pd.DataFrame({
+        "sample": ["sample1", "sample2"],
+        "subject": ["sbj1", "sbj1"],
+        "project": ["prj1", "prj1"],
+        "response": ["yes", "yes"],
+        "population": ["b_cell", "b_cell"],
+        "percentage": [10.0, 30.0],
+    })
+
+
+def test_subject_averaging_rejects_duplicate_sample_population(sample_observations):
+    duplicate = pd.concat([sample_observations, sample_observations.iloc[:1]], ignore_index=True)
+    with pytest.raises(ValueError, match="duplicate sample/population observations"):
+        calculate_subject_frequencies(duplicate)
+
+
+def test_subject_averaging_rejects_undefined_frequencies(sample_observations):
+    sample_observations.loc[0, "percentage"] = np.nan
+    with pytest.raises(ValueError, match="undefined cell frequencies"):
+        calculate_subject_frequencies(sample_observations)
+
+
+@pytest.mark.parametrize("responses", [("yes", "yes"), ("yes", "no", "no")])
+def test_comparison_requires_two_subjects_per_group(responses):
+    frequencies = pd.DataFrame({
+        "subject": [f"sbj{i}" for i in range(len(responses))],
+        "response": responses,
+        "population": "b_cell",
+        "percentage": 20.0,
+    })
+    with pytest.raises(ValueError, match="requires at least two subjects per group"):
+        compare_responses(frequencies)
+
+
+@pytest.mark.filterwarnings("ignore:Precision loss occurred:RuntimeWarning")
+def test_comparison_rejects_undefined_welch_results():
+    frequencies = pd.DataFrame({
+        "subject": ["sbj1", "sbj2", "sbj3", "sbj4"],
+        "response": ["yes", "yes", "no", "no"],
+        "population": "b_cell",
+        "percentage": 20.0,
+    })
+    with pytest.raises(ValueError, match="Welch's test produced undefined results"):
+        compare_responses(frequencies)
+
+
 def test_full_cohort_statistics_match_independent_csv_calculations(tmp_path):
     database = tmp_path / "cells.db"
     load_data(CSV_PATH, database)
