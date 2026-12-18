@@ -1,4 +1,4 @@
-"""Retrieve cell frequencies and compare treatment response groups."""
+"""Retrieve cell frequencies, compare response groups, and analyze sample subsets."""
 
 import sqlite3
 import tempfile
@@ -12,8 +12,22 @@ from scipy.stats import ttest_ind
 from load_data import DB_PATH, POPULATIONS
 
 
-OUTPUT_PATH = DB_PATH.parent / "outputs" / "cell_frequencies.csv"
-STATISTICAL_RESULTS_PATH = OUTPUT_PATH.parent / "statistical_results.csv"
+OUTPUT_DIR = DB_PATH.parent / "outputs"
+OUTPUT_PATH = OUTPUT_DIR / "cell_frequencies.csv"
+STATISTICAL_RESULTS_PATH = OUTPUT_DIR / "statistical_results.csv"
+
+BASELINE_CTE = """
+WITH baseline AS (
+    SELECT u.project, u.subject, u.condition, u.age, u.sex, u.treatment,
+           u.response, s.sample, s.sample_type, s.time_from_treatment_start
+    FROM samples AS s
+    JOIN subjects AS u ON s.subject = u.subject
+    WHERE u.condition = 'melanoma'
+      AND u.treatment = 'miraclib'
+      AND s.sample_type = 'PBMC'
+      AND s.time_from_treatment_start = 0
+)
+"""
 
 
 def _read_query(query: str, db_path: Path) -> pd.DataFrame:
@@ -115,6 +129,69 @@ def compare_responses(subject_frequencies: pd.DataFrame) -> pd.DataFrame:
     return summary
 
 
+def get_baseline_cohort(db_path: Path = DB_PATH) -> pd.DataFrame:
+    """Return the sample and subject metadata for the baseline cohort."""
+    return _read_query(BASELINE_CTE + "SELECT * FROM baseline ORDER BY sample", db_path)
+
+
+def get_baseline_project_counts(db_path: Path = DB_PATH) -> pd.DataFrame:
+    """Count baseline samples for every project, including empty projects."""
+    return _read_query(
+        BASELINE_CTE + """
+        SELECT p.project, COUNT(b.sample) AS sample_count
+        FROM projects AS p
+        LEFT JOIN baseline AS b ON p.project = b.project
+        GROUP BY p.project
+        ORDER BY p.project
+        """,
+        db_path,
+    )
+
+
+def get_baseline_response_counts(db_path: Path = DB_PATH) -> pd.DataFrame:
+    """Count distinct baseline subjects by treatment response."""
+    return _read_query(
+        BASELINE_CTE + """
+        SELECT response, COUNT(DISTINCT subject) AS subject_count
+        FROM baseline
+        GROUP BY response
+        ORDER BY response
+        """,
+        db_path,
+    )
+
+
+def get_baseline_sex_counts(db_path: Path = DB_PATH) -> pd.DataFrame:
+    """Count distinct baseline subjects by sex."""
+    return _read_query(
+        BASELINE_CTE + """
+        SELECT sex, COUNT(DISTINCT subject) AS subject_count
+        FROM baseline
+        GROUP BY sex
+        ORDER BY sex
+        """,
+        db_path,
+    )
+
+
+def get_male_responder_b_cell_summary(db_path: Path = DB_PATH) -> pd.DataFrame:
+    """Average raw baseline B cell counts across all eligible treatments and sample types."""
+    return _read_query(
+        """
+        SELECT COUNT(*) AS sample_count, AVG(c.count) AS average_b_cell_count
+        FROM cell_counts AS c
+        JOIN samples AS s ON c.sample = s.sample
+        JOIN subjects AS u ON s.subject = u.subject
+        WHERE u.condition = 'melanoma'
+          AND u.sex = 'M'
+          AND u.response = 'yes'
+          AND s.time_from_treatment_start = 0
+          AND c.population = 'b_cell'
+        """,
+        db_path,
+    )
+
+
 def export_csv(data: pd.DataFrame, output_path: Path) -> None:
     """Export full-precision analysis results, replacing completed files atomically."""
     output_path = Path(output_path)
@@ -133,6 +210,22 @@ if __name__ == "__main__":
     cohort = get_response_cohort()
     subject_frequencies = calculate_subject_frequencies(cohort)
     statistical_results = compare_responses(subject_frequencies)
+    baseline_cohort = get_baseline_cohort()
+    baseline_project_counts = get_baseline_project_counts()
+    baseline_response_counts = get_baseline_response_counts()
+    baseline_sex_counts = get_baseline_sex_counts()
+    b_cell_summary = get_male_responder_b_cell_summary()
 
     export_csv(frequencies, OUTPUT_PATH)
     export_csv(statistical_results, STATISTICAL_RESULTS_PATH)
+    export_csv(baseline_cohort, OUTPUT_DIR / "baseline_cohort.csv")
+    export_csv(baseline_project_counts, OUTPUT_DIR / "baseline_project_counts.csv")
+    export_csv(baseline_response_counts, OUTPUT_DIR / "baseline_response_counts.csv")
+    export_csv(baseline_sex_counts, OUTPUT_DIR / "baseline_sex_counts.csv")
+    export_csv(b_cell_summary, OUTPUT_DIR / "male_melanoma_b_cell.csv")
+
+    average = b_cell_summary.loc[0, "average_b_cell_count"]
+    if pd.isna(average):
+        print("Average B cell count: unavailable (no eligible samples)")
+    else:
+        print(f"Average B cell count among male melanoma baseline responders: {average:,.2f}")
