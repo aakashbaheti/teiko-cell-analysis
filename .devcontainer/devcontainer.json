@@ -1,0 +1,5 @@
+{
+  "name": "Teiko cell analysis",
+  "image": "mcr.microsoft.com/devcontainers/python:3.13-bookworm",
+  "forwardPorts": [8501]
+}
