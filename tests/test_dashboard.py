@@ -74,6 +74,7 @@ def test_dashboard_tabs_and_interactions(tmp_path, monkeypatch):
         "Cell Frequencies", "Treatment Response", "Baseline Analysis",
     ]
     assert app.metric[0].value == "10,500"
+    assert any(caption.value == "Full dataset totals (unchanged by filters)" for caption in app.caption)
     assert len(app.get("plotly_chart")) == 9
     frequencies = app.dataframe[0].value
     assert frequencies.shape == (52_500, 5)
@@ -95,6 +96,7 @@ def test_dashboard_tabs_and_interactions(tmp_path, monkeypatch):
     assert not app.exception
     assert set(app.dataframe[0].value["sample"]) == set(expected["sample"])
     assert len(app.dataframe[0].value) == len(expected) * 5
+    assert [metric.value for metric in app.metric[:3]] == ["10,500", "3,500", "3"]
     expected_frequencies = frequencies.loc[frequencies["sample"].isin(expected["sample"])]
     pd.testing.assert_frame_equal(
         app.dataframe[0].value.reset_index(drop=True), expected_frequencies.reset_index(drop=True)
@@ -260,6 +262,7 @@ def test_dashboard_reports_missing_database(tmp_path, monkeypatch):
     missing = tmp_path / "missing.db"
     app = start_dashboard(missing, monkeypatch)
     assert len(app.error) == 1
+    assert "make pipeline" in app.error[0].value
     assert "python load_data.py" in app.error[0].value
     assert not app.tabs
     assert not missing.exists()

@@ -127,6 +127,7 @@ def filter_samples(metadata: pd.DataFrame) -> pd.DataFrame:
 
 
 def render_frequencies(metadata: pd.DataFrame, frequencies: pd.DataFrame):
+    st.caption("Full dataset totals (unchanged by filters)")
     metrics = st.columns(3)
     metrics[0].metric("Samples", f"{metadata['sample'].nunique():,}")
     metrics[1].metric("Unique subjects", f"{metadata['subject'].nunique():,}")
@@ -373,7 +374,10 @@ def main(db_path: Path = DB_PATH):
         if version != database_version(db_path):
             st.rerun()
     except (OSError, sqlite3.Error, pd.errors.DatabaseError):
-        st.error("The SQLite database is unavailable. Run `python load_data.py` from the repository and then reload this dashboard.")
+        st.error(
+            "The SQLite database is unavailable. From the repository root, run `make pipeline` in Codespaces "
+            "or `python load_data.py` using your local Python environment, then reload this dashboard."
+        )
         st.stop()
 
     frequencies, response, baseline = st.tabs(["Cell Frequencies", "Treatment Response", "Baseline Analysis"])

@@ -140,10 +140,9 @@ Run tests using the same virtual environment.
 .\.venv\Scripts\python.exe -m pytest -q tests
 ```
 
-If Pytest cannot access its default Windows temporary directory, use a unique temporary directory inside the ignored workspace cache.
+If Pytest cannot access its default Windows temporary directory, use a unique temporary directory inside the ignored `.venv` directory.
 
 ```powershell
-New-Item -ItemType Directory -Path .pytest_cache -Force | Out-Null
-$testTemp = Join-Path (Resolve-Path .pytest_cache).Path ("pytest-" + [guid]::NewGuid().ToString("N"))
+$testTemp = Join-Path (Resolve-Path .venv).Path ("pytest-" + [guid]::NewGuid().ToString("N"))
 .\.venv\Scripts\python.exe -m pytest -q tests --basetemp $testTemp -p no:cacheprovider
 ```
