@@ -1,0 +1,15 @@
+# Generated SQLite databases
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+
+# Python and test caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Virtual environments and pipeline outputs
+.venv/
+venv/
+outputs/
