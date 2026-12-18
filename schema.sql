@@ -34,3 +34,21 @@ CREATE INDEX idx_subjects_cohort ON subjects(condition, treatment, response);
 CREATE INDEX idx_samples_subject_type_time ON samples(
     subject, sample_type, time_from_treatment_start
 );
+
+CREATE VIEW cell_frequencies AS
+WITH sample_totals AS (
+    SELECT sample, SUM(count) AS total_count
+    FROM cell_counts
+    GROUP BY sample
+)
+SELECT
+    c.sample,
+    t.total_count,
+    c.population,
+    c.count,
+    CASE
+        WHEN t.total_count = 0 THEN NULL
+        ELSE 100.0 * c.count / t.total_count
+    END AS percentage
+FROM cell_counts AS c
+JOIN sample_totals AS t ON c.sample = t.sample;
