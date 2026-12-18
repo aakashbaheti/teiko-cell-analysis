@@ -1,12 +1,21 @@
+import base64
+import json
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 from streamlit.testing.v1 import AppTest
 
+import analysis
 import load_data as loader
 
 
 APP_PATH = Path(__file__).resolve().parents[1] / "app.py"
+POPULATION_LABELS = {
+    "b_cell": "B cell", "cd8_t_cell": "CD8 T cell", "cd4_t_cell": "CD4 T cell",
+    "nk_cell": "NK cell", "monocyte": "Monocyte",
+}
+RESPONSE_LABELS = {"yes": "Responder", "no": "Non-responder"}
 
 
 def start_dashboard(database, monkeypatch):
@@ -14,6 +23,47 @@ def start_dashboard(database, monkeypatch):
     app = AppTest.from_file(str(APP_PATH), default_timeout=45).run()
     assert not app.exception
     return app
+
+
+def chart_specs(app):
+    return [json.loads(chart.proto.spec) for chart in app.get("plotly_chart")]
+
+
+def plotted_values(values):
+    # Plotly serializes numeric arrays using either lists or base64-encoded data.
+    if isinstance(values, dict):
+        return np.frombuffer(base64.b64decode(values["bdata"]), dtype=values["dtype"])
+    return np.asarray(values)
+
+
+def assert_sample_composition(app, frequencies, sample):
+    chart = next(spec for spec in chart_specs(app) if spec["data"][0].get("orientation") == "h")
+    expected = frequencies.loc[frequencies["sample"].eq(sample)].set_index("population")
+    traces = {trace["name"]: trace for trace in chart["data"]}
+    assert set(traces) == set(POPULATION_LABELS.values())
+    for population, label in POPULATION_LABELS.items():
+        np.testing.assert_array_equal(
+            plotted_values(traces[label]["x"]), [expected.loc[population, "percentage"]]
+        )
+
+
+def assert_boxplot_observations(app, observations):
+    charts = {
+        spec["layout"]["title"]["text"]: spec["data"]
+        for spec in chart_specs(app) if spec["data"][0]["type"] == "box"
+    }
+    assert set(charts) == set(POPULATION_LABELS.values())
+    for population, label in POPULATION_LABELS.items():
+        traces = {trace["name"]: trace for trace in charts[label]}
+        assert set(traces) == set(RESPONSE_LABELS.values())
+        for response, group_label in RESPONSE_LABELS.items():
+            expected = observations.loc[
+                observations["population"].eq(population) & observations["response"].eq(response),
+                "percentage",
+            ].to_numpy()
+            np.testing.assert_array_equal(
+                np.sort(plotted_values(traces[group_label]["y"])), np.sort(expected)
+            )
 
 
 def test_dashboard_tabs_and_interactions(tmp_path, monkeypatch):
@@ -45,16 +95,34 @@ def test_dashboard_tabs_and_interactions(tmp_path, monkeypatch):
     assert not app.exception
     assert set(app.dataframe[0].value["sample"]) == set(expected["sample"])
     assert len(app.dataframe[0].value) == len(expected) * 5
+    expected_frequencies = frequencies.loc[frequencies["sample"].isin(expected["sample"])]
+    pd.testing.assert_frame_equal(
+        app.dataframe[0].value.reset_index(drop=True), expected_frequencies.reset_index(drop=True)
+    )
+    assert not app.get("download_button")[0].proto.disabled
 
     selected_sample = expected["sample"].iloc[-1]
     app.selectbox(key="selected_sample").set_value(selected_sample).run()
     assert not app.exception
     assert app.selectbox(key="selected_sample").value == selected_sample
+    assert_sample_composition(app, frequencies, selected_sample)
 
     app.multiselect(key="filter_project").set_value(["prj2"]).run()
     assert not app.exception
     assert app.dataframe[0].value.empty
     assert any("No samples match" in message.value for message in app.info)
+    assert app.get("download_button")[0].proto.disabled
+    assert not app.selectbox
+
+    # Clearing other filters restores the cohort, including unavailable responses.
+    for field in filters:
+        app.multiselect(key=f"filter_{field}").set_value([])
+    app.multiselect(key="filter_response").set_value(["Unavailable"]).run()
+    assert not app.exception
+    unavailable = source.loc[source["response"].isna(), "sample"]
+    assert set(app.dataframe[0].value["sample"]) == set(unavailable)
+    assert app.selectbox(key="selected_sample").value in set(unavailable)
+    assert not app.get("download_button")[0].proto.disabled
 
     app.radio(key="distribution_view").set_value("Individual samples").run()
     assert not app.exception
@@ -62,14 +130,94 @@ def test_dashboard_tabs_and_interactions(tmp_path, monkeypatch):
     assert any("shown descriptively" in caption.value for caption in app.caption)
 
     baseline_sample = app.dataframe[-1].value["sample"].iloc[0]
+    baseline_subject = app.dataframe[-1].value["subject"].iloc[0]
     app.text_input(key="baseline_search").set_value(baseline_sample).run()
     assert not app.exception
     assert app.dataframe[-1].value["sample"].tolist() == [baseline_sample]
     assert any(metric.value == "10,206.15" for metric in app.metric)
 
+    app.text_input(key="baseline_search").set_value(baseline_subject.upper()).run()
+    assert not app.exception
+    assert app.dataframe[-1].value["subject"].tolist() == [baseline_subject]
+
     app.text_input(key="baseline_search").set_value("not-a-sample").run()
     assert not app.exception
     assert app.dataframe[-1].value.empty
+
+
+def test_dashboard_matches_analytical_functions(tmp_path, monkeypatch):
+    database = tmp_path / "dashboard.db"
+    loader.load_data(loader.CSV_PATH, database)
+    app = start_dashboard(database, monkeypatch)
+
+    metadata = analysis.get_sample_metadata(database)
+    frequencies = analysis.get_cell_frequencies(database)
+    cohort = analysis.get_response_cohort(database)
+    subjects = analysis.calculate_subject_frequencies(cohort)
+    statistics = analysis.compare_responses(subjects)
+    baseline = analysis.get_baseline_cohort(database)
+    b_cells = analysis.get_male_responder_b_cell_summary(database).iloc[0]
+
+    pd.testing.assert_frame_equal(app.dataframe[0].value, frequencies, check_exact=True)
+    pd.testing.assert_frame_equal(app.dataframe[-1].value, baseline, check_exact=True)
+    metrics = {metric.label: metric.value for metric in app.metric}
+    assert metrics["Samples"] == f"{metadata['sample'].nunique():,}"
+    assert metrics["Unique subjects"] == f"{metadata['subject'].nunique():,}"
+    assert metrics["Projects"] == f"{metadata['project'].nunique():,}"
+    for response, label in RESPONSE_LABELS.items():
+        group = cohort.loc[cohort["response"].eq(response)]
+        assert metrics[f"{label} samples"] == f"{group['sample'].nunique():,}"
+        assert metrics[f"{label} subjects"] == f"{group['subject'].nunique():,}"
+    assert metrics["Baseline samples"] == f"{len(baseline):,}"
+    assert metrics["Unique baseline subjects"] == f"{baseline['subject'].nunique():,}"
+    assert metrics["Mean raw B cells per sample"] == f"{b_cells['average_b_cell_count']:,.2f}"
+    assert metrics["Eligible samples"] == f"{int(b_cells['sample_count']):,}"
+
+    display_statistics = app.dataframe[1].value
+    assert display_statistics["Population"].tolist() == statistics["population"].map(POPULATION_LABELS).tolist()
+    for display, analytical in (
+        ("Responder mean (%)", "responder_mean_percentage"),
+        ("Non-responder mean (%)", "non_responder_mean_percentage"),
+        ("Difference (pp)", "mean_difference_pp"),
+        ("Raw p-value", "raw_p_value"),
+        ("Holm p-value", "adjusted_p_value"),
+    ):
+        np.testing.assert_array_equal(display_statistics[display], statistics[analytical])
+    assert display_statistics["95% CI (pp)"].tolist() == [
+        f"[{low:.3f}, {high:.3f}]"
+        for low, high in zip(statistics["ci_95_lower_pp"], statistics["ci_95_upper_pp"])
+    ]
+    assert display_statistics["Significant"].tolist() == statistics["significant"].map({True: "Yes", False: "No"}).tolist()
+
+    projects = analysis.get_baseline_project_counts(database).set_index("project")["sample_count"]
+    assert app.dataframe[2].value.set_index("Project")["Samples"].to_dict() == projects.to_dict()
+    responses = analysis.get_baseline_response_counts(database).set_index("response")["subject_count"]
+    assert app.dataframe[3].value.set_index("Response")["Subjects"].to_dict() == responses.rename(index=RESPONSE_LABELS).to_dict()
+    sexes = analysis.get_baseline_sex_counts(database).set_index("sex")["subject_count"]
+    assert app.dataframe[4].value.set_index("Sex")["Subjects"].to_dict() == sexes.rename(index={"F": "Female", "M": "Male"}).to_dict()
+
+    count_charts = [
+        spec["data"] for spec in chart_specs(app)
+        if spec["data"][0]["type"] == "bar" and spec["data"][0].get("orientation") != "h"
+    ]
+    expected_counts = [
+        projects.to_dict(), responses.rename(index=RESPONSE_LABELS).to_dict(),
+        sexes.rename(index={"F": "Female", "M": "Male"}).to_dict(),
+    ]
+    assert len(count_charts) == len(expected_counts)
+    for traces, expected in zip(count_charts, expected_counts):
+        actual = {label: count for trace in traces for label, count in zip(trace["x"], plotted_values(trace["y"]))}
+        assert actual == expected
+
+    assert_sample_composition(app, frequencies, app.selectbox(key="selected_sample").value)
+    assert_boxplot_observations(app, subjects)
+    app.radio(key="distribution_view").set_value("Individual samples").run()
+    assert not app.exception
+    assert_boxplot_observations(app, cohort)
+    pd.testing.assert_frame_equal(app.dataframe[1].value, display_statistics, check_exact=True)
+    app.radio(key="distribution_view").set_value("Subject-level averages").run()
+    assert not app.exception
+    assert_boxplot_observations(app, subjects)
 
 
 def test_dashboard_refreshes_after_database_rebuild(tmp_path, monkeypatch):
@@ -77,6 +225,8 @@ def test_dashboard_refreshes_after_database_rebuild(tmp_path, monkeypatch):
     loader.load_data(loader.CSV_PATH, database)
     app = start_dashboard(database, monkeypatch)
     assert app.metric[0].value == "10,500"
+    app.multiselect(key="filter_project").set_value(["prj2"]).run()
+    assert not app.exception
 
     source = tmp_path / "small.csv"
     pd.read_csv(loader.CSV_PATH).head(6).to_csv(source, index=False)
@@ -84,10 +234,32 @@ def test_dashboard_refreshes_after_database_rebuild(tmp_path, monkeypatch):
     app.run()
     assert not app.exception
     assert app.metric[0].value == "6"
-    assert len(app.dataframe[0].value) == 30
+    assert app.multiselect(key="filter_project").value == []
+    pd.testing.assert_frame_equal(app.dataframe[0].value, analysis.get_cell_frequencies(database))
+
+
+def test_dashboard_handles_empty_analytical_cohorts(tmp_path, monkeypatch):
+    source = pd.read_csv(loader.CSV_PATH)
+    healthy = source.loc[source["condition"].eq("healthy")].head(3)
+    csv_path = tmp_path / "healthy.csv"
+    healthy.to_csv(csv_path, index=False)
+    database = tmp_path / "dashboard.db"
+    loader.load_data(csv_path, database)
+    app = start_dashboard(database, monkeypatch)
+    assert len(app.dataframe[0].value) == 15
+    assert any("No samples match the response-analysis cohort" in message.value for message in app.info)
+    assert app.dataframe[-1].value.empty
+    metrics = {metric.label: metric.value for metric in app.metric}
+    assert metrics["Baseline samples"] == "0"
+    assert metrics["Unique baseline subjects"] == "0"
+    assert metrics["Mean raw B cells per sample"] == "Unavailable"
+    assert metrics["Eligible samples"] == "0"
 
 
 def test_dashboard_reports_missing_database(tmp_path, monkeypatch):
-    app = start_dashboard(tmp_path / "missing.db", monkeypatch)
+    missing = tmp_path / "missing.db"
+    app = start_dashboard(missing, monkeypatch)
     assert len(app.error) == 1
     assert "python load_data.py" in app.error[0].value
+    assert not app.tabs
+    assert not missing.exists()
